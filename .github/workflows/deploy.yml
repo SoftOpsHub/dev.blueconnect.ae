@@ -1,0 +1,106 @@
+name: Build and deploy dev.blueconnect.ae
+
+# Publishes the BlueConnect website (SoftOpsHub/blueconnect.ae) on
+# https://dev.blueconnect.ae with SITE_ENV=dev: same pages and share landing page as
+# blueconnect.ae, but the app-link files list the Dev app (com.dev.blueconnect) only,
+# and search engines are told not to index it.
+#
+# Which commit to build comes from the SOURCE file. The blueconnect.ae workflow
+# force-pushes the `deploy` branch (this repo's main + SOURCE = its new
+# commit) after every push to its main branch, which runs this workflow.
+
+on:
+  push:
+    branches: [main, deploy]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of SoftOpsHub/blueconnect.ae to publish (empty = the commit in SOURCE)"
+        required: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time; never cancel a deploy that is already running.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  SITE_ENV: dev
+  SITE_HOST: dev.blueconnect.ae
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: mirror
+
+      - name: Pick the website commit
+        id: source
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: echo "ref=${INPUT_REF:-$(head -n1 mirror/SOURCE)}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: SoftOpsHub/blueconnect.ae
+          ref: ${{ steps.source.outputs.ref }}
+          path: site
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Build and check
+        working-directory: site
+        run: |
+          echo "Building SoftOpsHub/blueconnect.ae@$(git rev-parse HEAD) for $SITE_ENV"
+          npm ci
+          npm run build
+          npm run check-links
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/out
+          # v5 drops dot-folders by default; .well-known/ must be published.
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+      - name: Smoke test the app-link files
+        # Warns instead of failing while DNS for $SITE_HOST is not set up yet.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          sleep 15
+          status=0
+          for path in .well-known/assetlinks.json .well-known/apple-app-site-association; do
+            url="https://$SITE_HOST/$path"
+            result=$(curl -sS --max-time 15 --retry 2 --retry-delay 5 --retry-all-errors \
+              -o /tmp/body -w '%{http_code} %{num_redirects} %{content_type}' "$url" || true)
+            if [ "${result%% *}" = "200" ] && [ "$(echo "$result" | cut -d' ' -f2)" = "0" ] \
+               && grep -q "com.dev.blueconnect" /tmp/body; then
+              echo "✓ $url ($result)"
+            else
+              echo "::warning::$url is not served with 200, no redirect and the Dev app ($result)"
+              status=1
+            fi
+          done
+          exit $status
